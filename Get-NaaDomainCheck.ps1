@@ -282,6 +282,32 @@ function ConvertFrom-PolicySecret {
 
     try { Add-Type -AssemblyName System.Security -ErrorAction Stop } catch { }
 
+    # The DPAPI blob header carries the machine master key GUID at offset 24.
+    # Checking whether that key still exists on this host tells us right away
+    # whether the secret is unsealable here at all.
+    $masterKeyNote = ''
+    if ($bytes.Length -ge 40) {
+        try {
+            $segment = New-Object byte[] 16
+            [Array]::Copy($bytes, 4, $segment, 0, 16)
+            $providerGuid = [Guid] $segment
+            [byte[]] $dpapiProviderBytes = 0xD0,0x8C,0x9D,0xDF,0x01,0x15,0xD1,0x11,0x8C,0x7A,0x00,0xC0,0x4F,0xC2,0x97,0xEB
+            if ($providerGuid -eq ([Guid] $dpapiProviderBytes)) {
+                [Array]::Copy($bytes, 24, $segment, 0, 16)
+                $masterKeyGuid = [Guid] $segment
+                $keyDir = Join-Path $env:SystemRoot 'System32\Microsoft\Protect\S-1-5-18'
+                $keyFile = Join-Path $keyDir $masterKeyGuid.ToString()
+                if (Test-Path -LiteralPath $keyFile) {
+                    $masterKeyNote = ' The blob was sealed with machine master key ' + $masterKeyGuid + ', which is present on this host.'
+                } else {
+                    $masterKeyNote = ' The blob was sealed with machine master key ' + $masterKeyGuid + ', which is NOT present under System32\Microsoft\Protect\S-1-5-18 on this host, so this secret cannot be unsealed here.'
+                }
+            } else {
+                $masterKeyNote = ' The blob header is not a DPAPI header (unexpected provider GUID), so this value is not a sealed DPAPI secret.'
+            }
+        } catch { }
+    }
+
     $errors = New-Object System.Collections.Generic.List[string]
     foreach ($scope in @('LocalMachine', 'CurrentUser')) {
         try {
@@ -296,14 +322,16 @@ function ConvertFrom-PolicySecret {
             }
             $errors.Add($scope + ': unprotected to an empty value')
         } catch {
-            $message = [string] $_.Exception.Message
-            if ($message.Length -gt 120 -or (Test-SealedSecret $message)) { $message = $_.Exception.GetType().Name }
-            $hresult = ('0x{0:X8}' -f $_.Exception.HResult)
+            $ex = $_.Exception
+            while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
+            $message = [string] $ex.Message
+            if ($message.Length -gt 120 -or (Test-SealedSecret $message)) { $message = $ex.GetType().Name }
+            $hresult = ('0x{0:X8}' -f $ex.HResult)
             $errors.Add($scope + ': ' + $message + ' (' + $hresult + ')')
         }
     }
 
-    $result.Reason = 'DPAPI unprotect failed - ' + ($errors -join '; ') + '.'
+    $result.Reason = 'DPAPI unprotect failed - ' + ($errors -join '; ') + '.' + $masterKeyNote
     return $result
 }
 

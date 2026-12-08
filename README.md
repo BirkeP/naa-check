@@ -18,11 +18,6 @@ adminCount, delegation flags).
 # Also print the recovered password. Only use with a trusted output
 # destination.
 .\Get-NaaDomainCheck.ps1 -Decrypt -ShowPassword
-
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"& 'C:\Programmering\naa-check\Get-NaaDomainCheck.ps1' -Decrypt | Out-File -LiteralPath 'C:\Programmering\naa-check\out.txt' -Encoding utf8`""
-$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-Register-ScheduledTask -TaskName 'NaaCheck' -Action $action -Principal $principal -Force
-Start-ScheduledTask -TaskName 'NaaCheck'
 ```
 
 Run elevated (or as a ConfigMgr script, which runs as SYSTEM) — reading the
@@ -41,6 +36,11 @@ context.
 - If unsealing fails (wrong context, corrupted secret), the value counts as
   still sealed and the script prints the sanitized failure reason — DPAPI
   error text carries no secret material, so it is safe to log.
+- The reason line unwraps to the inner DPAPI error (a bare `0x80131501` is
+  just PowerShell's method-call wrapper, not the real error) and, when the
+  blob header parses, names the machine master key that sealed the secret
+  and whether that key is still present under
+  `System32\Microsoft\Protect\S-1-5-18` on the host.
 
 ## Troubleshooting "could not be unsealed"
 
