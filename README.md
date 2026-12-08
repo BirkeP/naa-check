@@ -27,11 +27,29 @@ context.
 ## Decryption behaviour
 
 - Nothing is decrypted unless `-Decrypt` is passed explicitly.
-- A sealed username value is unsealed via DPAPI
-  (`ProtectedData::Unprotect`, `LocalMachine` scope) and then goes through
-  the normal account/rights checks.
+- A sealed username value is unsealed via DPAPI, trying the `LocalMachine`
+  scope first and then the `CurrentUser` scope (which is what the ConfigMgr
+  client uses when it seals secrets as SYSTEM), and then goes through the
+  normal account/rights checks.
 - The password is only read from the policy when `-Decrypt` is set, and is
   only printed when `-ShowPassword` is also set.
 - If unsealing fails (wrong context, corrupted secret), the value counts as
-  still sealed and the script says so — no exception text is echoed, so
-  secret material cannot leak through error messages.
+  still sealed and the script prints the sanitized failure reason — DPAPI
+  error text carries no secret material, so it is safe to log.
+
+## Troubleshooting "could not be unsealed"
+
+The failure reason line tells you which case you are in:
+
+- `Key not valid for use in specified state (0x8009000B)` even though you ran
+  as SYSTEM: the process is probably not genuine SYSTEM. SYSTEM tokens
+  created by some elevation tools (AdvancedRun, token duplication) fail DPAPI
+  machine-key calls. Compare with `psexec -s -i powershell.exe` or a
+  scheduled task running as SYSTEM.
+- The same error under genuine SYSTEM (psexec/scheduled task): the secret was
+  sealed with a DPAPI machine key this host no longer holds — the machine was
+  imaged/sysprepped, the machine key rotated, or the policy arrived from
+  another host. Update the NAA entry in ConfigMgr so it re-seals locally,
+  then run the script again.
+- `Data is invalid (0x8007000D)` or "no usable DPAPI blob": the sealed value
+  did not parse. Grab the failure line and open an issue.

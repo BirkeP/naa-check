@@ -17,6 +17,10 @@
     policy. Decryption requires SYSTEM context (run elevated) because the
     policy secrets are protected with DPAPI for the local machine.
 
+    When unsealing fails, the script prints the sanitized DPAPI failure
+    reason (for example "Key not valid for use in specified state
+    (0x8009000B)"). That error text carries no secret material.
+
 .EXAMPLE
     .\Get-NaaDomainCheck.ps1
     Checks the NAA account without touching sealed policy secrets.
@@ -236,13 +240,24 @@ function ConvertFrom-PolicySecret {
     .DESCRIPTION
         A sealed policy value looks like:
             <PolicySecret Version="1"><![CDATA[<hex DPAPI blob>]]></PolicySecret>
-        The DPAPI blob is unprotected for the local machine (which is why this
-        needs SYSTEM/elevated context) and returned as a plain string. Any
-        failure returns $null; errors are swallowed so secret material can
-        never leak through exception messages.
+        The blob is unprotected with DPAPI, first for the local machine scope
+        and then for the current user scope (which is what the ConfigMgr
+        client uses when it seals secrets as SYSTEM), and returned as a plain
+        string.
+
+        Returns a result object with two properties:
+          Value  - the unsealed string, or $null when unsealing failed.
+          Reason - a sanitized, non-secret explanation of the failure, or
+                   $null on success. DPAPI error text (for example
+                   "Key not valid for use in specified state") carries no
+                   secret material and is safe to print.
     #>
     param([string] $Secret)
-    if ([string]::IsNullOrWhiteSpace($Secret)) { return $null }
+    $result = [pscustomobject]@{ Value = $null; Reason = $null }
+    if ([string]::IsNullOrWhiteSpace($Secret)) {
+        $result.Reason = 'the policy value is empty.'
+        return $result
+    }
 
     $text = $Secret.Trim()
     if ($text -match '(?s)<!\[CDATA\[(.+?)\]\]>') { $text = $Matches[1].Trim() }
@@ -259,20 +274,37 @@ function ConvertFrom-PolicySecret {
             $bytes[$i] = [Convert]::ToByte($compact.Substring($i * 2, 2), 16)
         }
     } else {
-        try { $bytes = [Convert]::FromBase64String($text) } catch { return $null }
+        try { $bytes = [Convert]::FromBase64String($text) } catch {
+            $result.Reason = 'the sealed value contains no usable DPAPI blob (not hex or base64).'
+            return $result
+        }
     }
 
-    try {
-        Add-Type -AssemblyName System.Security -ErrorAction Stop
-        $plain = [Security.Cryptography.ProtectedData]::Unprotect(
-            $bytes, $null, [Security.Cryptography.DataProtectionScope]::LocalMachine)
-        $value = [Text.Encoding]::Unicode.GetString($plain)
-        $value = $value.TrimEnd([char]0).Trim()
-        if ($value.Length -eq 0) { return $null }
-        return $value
-    } catch {
-        return $null
+    try { Add-Type -AssemblyName System.Security -ErrorAction Stop } catch { }
+
+    $errors = New-Object System.Collections.Generic.List[string]
+    foreach ($scope in @('LocalMachine', 'CurrentUser')) {
+        try {
+            $scopeEnum = [Security.Cryptography.DataProtectionScope]::LocalMachine
+            if ($scope -eq 'CurrentUser') { $scopeEnum = [Security.Cryptography.DataProtectionScope]::CurrentUser }
+            $plain = [Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, $scopeEnum)
+            $value = [Text.Encoding]::Unicode.GetString($plain)
+            $value = $value.TrimEnd([char]0).Trim()
+            if ($value.Length -gt 0) {
+                $result.Value = $value
+                return $result
+            }
+            $errors.Add($scope + ': unprotected to an empty value')
+        } catch {
+            $message = [string] $_.Exception.Message
+            if ($message.Length -gt 120 -or (Test-SealedSecret $message)) { $message = $_.Exception.GetType().Name }
+            $hresult = ('0x{0:X8}' -f $_.Exception.HResult)
+            $errors.Add($scope + ': ' + $message + ' (' + $hresult + ')')
+        }
     }
+
+    $result.Reason = 'DPAPI unprotect failed - ' + ($errors -join '; ') + '.'
+    return $result
 }
 
 function Write-AccountReport {
@@ -377,22 +409,24 @@ $clearPasswords = @{}
 $sealedCount = 0
 $decryptedCount = 0
 $decryptFailedCount = 0
+$decryptFailureReason = $null
 for ($i = 0; $i -lt $usernameValues.Count; $i++) {
     $value = $usernameValues[$i]
     if ([string]::IsNullOrWhiteSpace($value)) { continue }
     if (Test-SealedSecret $value) {
         if ($Decrypt) {
             # Decryption was explicitly requested by the caller.
-            $plain = ConvertFrom-PolicySecret -Secret $value
-            if ($null -ne $plain) {
+            $unsealed = ConvertFrom-PolicySecret -Secret $value
+            if ($null -ne $unsealed.Value) {
                 $decryptedCount += 1
-                if (-not $clearNames.Contains($plain)) {
-                    $clearNames.Add($plain)
-                    if ($i -lt $passwordValues.Count) { $clearPasswords[$plain] = $passwordValues[$i] }
+                if (-not $clearNames.Contains($unsealed.Value)) {
+                    $clearNames.Add($unsealed.Value)
+                    if ($i -lt $passwordValues.Count) { $clearPasswords[$unsealed.Value] = $passwordValues[$i] }
                 }
                 continue
             }
             $decryptFailedCount += 1
+            if ($null -eq $decryptFailureReason) { $decryptFailureReason = $unsealed.Reason }
         }
         $sealedCount += 1
         continue
@@ -412,7 +446,7 @@ if ($Decrypt) {
         $secret = $clearPasswords[$name]
         if ([string]::IsNullOrWhiteSpace($secret)) { $recoveredPasswords[$name] = ''; continue }
         if (Test-SealedSecret $secret) {
-            $recoveredPasswords[$name] = ConvertFrom-PolicySecret -Secret $secret
+            $recoveredPasswords[$name] = (ConvertFrom-PolicySecret -Secret $secret).Value
         } else {
             $recoveredPasswords[$name] = $secret.Trim()
         }
@@ -435,7 +469,9 @@ if ($sealedCount -gt 0 -and $clearNames.Count -eq 0) {
     Write-Output 'Account: sealed'
     Write-Output 'Kind: not checked'
     if ($Decrypt) {
-        Write-Output ('Note: ' + $sealedCount + ' policy secret(s) could not be unsealed. Decryption needs SYSTEM/elevated context on the machine that holds the policy.')
+        Write-Output ('Note: ' + $sealedCount + ' policy secret(s) could not be unsealed. Reason: ' + $decryptFailureReason)
+        Write-Output 'Hint: confirm the process is genuine SYSTEM (psexec -s -i, or a scheduled task running as SYSTEM). SYSTEM tokens produced by some elevation tools fail DPAPI machine-key calls.'
+        Write-Output 'Hint: if it still fails as genuine SYSTEM, the secret was sealed with a DPAPI machine key this host no longer holds (imaged/sysprepped host or machine key rotation). Update the NAA entry in ConfigMgr so it re-seals locally, then run again.'
     } else {
         Write-Output 'Note: this computer has a Network Access Account policy, and the account name is sealed. Rights are not queried, because decryption was not requested.'
     }
@@ -446,7 +482,7 @@ if ($sealedCount -gt 0) {
     Write-Output ('Note: ' + $sealedCount + ' additional policy secret(s) were left sealed.')
 }
 if ($decryptFailedCount -gt 0) {
-    Write-Output ('Note: ' + $decryptFailedCount + ' sealed secret(s) failed to decrypt.')
+    Write-Output ('Note: ' + $decryptFailedCount + ' sealed secret(s) failed to decrypt. Reason: ' + $decryptFailureReason)
 }
 
 foreach ($account in $clearNames) {
