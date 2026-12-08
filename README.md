@@ -18,6 +18,10 @@ adminCount, delegation flags).
 # Also print the recovered password. Only use with a trusted output
 # destination.
 .\Get-NaaDomainCheck.ps1 -Decrypt -ShowPassword
+
+
+schtasks /create /tn NaaCheck /tr "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\path\Get-NaaDomainCheck.ps1' -Decrypt *> 'C:\path\out.txt'\"" /sc once /st 23:59 /ru SYSTEM /rl HIGHEST /f
+schtasks /run /tn NaaCheck
 ```
 
 Run elevated (or as a ConfigMgr script, which runs as SYSTEM) — reading the
