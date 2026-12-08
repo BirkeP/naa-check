@@ -19,9 +19,10 @@ adminCount, delegation flags).
 # destination.
 .\Get-NaaDomainCheck.ps1 -Decrypt -ShowPassword
 
-
-schtasks /create /tn NaaCheck /tr "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\path\Get-NaaDomainCheck.ps1' -Decrypt *> 'C:\path\out.txt'\"" /sc once /st 23:59 /ru SYSTEM /rl HIGHEST /f
-schtasks /run /tn NaaCheck
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"& 'C:\Programmering\naa-check\Get-NaaDomainCheck.ps1' -Decrypt | Out-File -LiteralPath 'C:\Programmering\naa-check\out.txt' -Encoding utf8`""
+$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName 'NaaCheck' -Action $action -Principal $principal -Force
+Start-ScheduledTask -TaskName 'NaaCheck'
 ```
 
 Run elevated (or as a ConfigMgr script, which runs as SYSTEM) — reading the
